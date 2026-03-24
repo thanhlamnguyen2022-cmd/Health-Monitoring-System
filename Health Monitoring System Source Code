@@ -1,0 +1,922 @@
+#include <Wire.h>
+#include <Adafruit_MLX90614.h>
+#include "MAX30105.h"
+#include "heartRate.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <time.h>
+#include <string.h>
+
+/*************************************************
+ * WIFI
+ *************************************************/
+const char* ssid     = "Thanh Trọng";
+const char* password = "maydoanthuxem";
+
+/*************************************************
+ * FIREBASE
+ *************************************************/
+const char* firebaseLatestUrl =
+  "https://health-monitoring-system-ic-default-rtdb.asia-southeast1.firebasedatabase.app/health/latest.json";
+
+const char* firebaseHistoryUrl =
+  "https://health-monitoring-system-ic-default-rtdb.asia-southeast1.firebasedatabase.app/health/history.json";
+
+const char* firebaseAlertsUrl =
+  "https://health-monitoring-system-ic-default-rtdb.asia-southeast1.firebasedatabase.app/health/alerts.json";
+
+/*************************************************
+ * CHAN KET NOI
+ *************************************************/
+#define BUTTON_PIN 13
+#define BUZZER_PIN 25
+
+/*************************************************
+ * NGUONG CANH BAO
+ *************************************************/
+#define FEVER_TEMP_MIN 36.0
+#define FEVER_TEMP_MAX 37.5
+#define BPM_MIN        60
+#define BPM_MAX        100
+
+/*************************************************
+ * NGUONG NHAN DIEN CAM BIEN
+ *************************************************/
+// MAX30102
+#define HEART_IR_THRESHOLD 50000
+
+// MLX90614
+// Luu y: MLX do nhiet do be mat/da, khong phai nhiet do loi co the.
+// Nen can hieu chinh TEMP_CAL_OFFSET sau khi test thuc te.
+#define TEMP_TOUCH_MIN         28.0
+#define TEMP_TOUCH_MAX         40.5
+#define TEMP_TOUCH_DELTA       0.8
+#define TEMP_CAL_OFFSET        0.0
+#define TEMP_STABLE_RANGE      0.25
+#define TEMP_TOUCH_CONFIRM     3
+#define TEMP_RELEASE_CONFIRM   3
+
+/*************************************************
+ * THAM SO DO
+ *************************************************/
+#define HEART_WARMUP_MS        7000
+#define HEART_LOOP_DELAY_MS    5
+#define IDLE_LOOP_DELAY_MS     20
+#define TEMP_SAMPLE_INTERVAL   120
+#define DEBUG_INTERVAL         500
+#define WIFI_RETRY_INTERVAL    10000
+
+/*************************************************
+ * DOI TUONG CAM BIEN
+ *************************************************/
+Adafruit_MLX90614 mlx = Adafruit_MLX90614();
+MAX30105 max30102;
+
+/*************************************************
+ * MODE
+ *************************************************/
+enum ActiveMode {
+  MODE_IDLE,
+  MODE_HEART,
+  MODE_TEMP
+};
+
+enum UploadType {
+  UPLOAD_HEART,
+  UPLOAD_TEMP,
+  UPLOAD_ALERT
+};
+
+struct UploadEvent {
+  UploadType type;
+  int bpm;
+  float temp;
+  bool alarm;
+  char message[120];
+};
+
+/*************************************************
+ * BIEN DUNG CHUNG
+ *************************************************/
+QueueHandle_t uploadQueue;
+portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
+
+volatile ActiveMode activeMode = MODE_IDLE;
+
+volatile bool alarmActive = false;
+volatile bool alarmMuted = false;
+
+volatile bool fingerOnMax = false;
+volatile bool fingerOnMlx = false;
+
+volatile bool heartReady = false;
+volatile bool tempReady = false;
+
+volatile long sharedIrValue = 0;
+volatile int sharedBpmAvg = 0;
+volatile float sharedObjectTemp = 0.0;
+volatile float sharedAmbientTemp = 0.0;
+volatile float sharedTempAvg = 0.0;
+
+volatile bool wifiConnectedFlag = false;
+
+/*************************************************
+ * HEART STATE - CHI SENSOR TASK DUNG
+ *************************************************/
+const byte RATE_SIZE = 4;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+
+long lastBeat = 0;
+float beatsPerMinute = 0;
+int bpmAvg = 0;
+byte validBeatCount = 0;
+int lastQueuedBpm = -1;
+bool lastHeartDanger = false;
+unsigned long heartStartMillis = 0;
+
+/*************************************************
+ * TEMP STATE - CHI SENSOR TASK DUNG
+ *************************************************/
+float tempSamples[8];
+byte tempSampleIndex = 0;
+byte tempSampleCount = 0;
+
+float objectTempRaw = 0.0;
+float ambientTempRaw = 0.0;
+float tempAvg = 0.0;
+
+bool newTempSampleAvailable = false;
+int lastQueuedTempTenths = 10000;
+bool lastTempDanger = false;
+
+byte mlxTouchStreak = 0;
+byte mlxReleaseStreak = 0;
+unsigned long lastTempSampleMillis = 0;
+
+/*************************************************
+ * DEBUG / BUTTON
+ *************************************************/
+unsigned long lastDebugMillis = 0;
+unsigned long lastButtonMillis = 0;
+bool lastButtonState = HIGH;
+const unsigned long buttonDebounceMs = 250;
+
+/*************************************************
+ * WIFI / TIME
+ *************************************************/
+unsigned long lastWiFiRetryMillis = 0;
+
+/*************************************************
+ * HELPER
+ *************************************************/
+const char* modeToString(ActiveMode mode) {
+  switch (mode) {
+    case MODE_HEART: return "heart";
+    case MODE_TEMP:  return "temp";
+    default:         return "idle";
+  }
+}
+
+unsigned long long getEpochMillis() {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return ((unsigned long long)tv.tv_sec * 1000ULL) + (tv.tv_usec / 1000ULL);
+}
+
+String uint64ToString(unsigned long long value) {
+  char buffer[32];
+  snprintf(buffer, sizeof(buffer), "%llu", value);
+  return String(buffer);
+}
+
+void setSharedMode(ActiveMode mode) {
+  portENTER_CRITICAL(&dataMux);
+  activeMode = mode;
+  portEXIT_CRITICAL(&dataMux);
+}
+
+void setSharedHeartState(long ir, int bpm, bool ready, bool finger) {
+  portENTER_CRITICAL(&dataMux);
+  sharedIrValue = ir;
+  sharedBpmAvg = bpm;
+  heartReady = ready;
+  fingerOnMax = finger;
+  portEXIT_CRITICAL(&dataMux);
+}
+
+void setSharedTempState(float obj, float amb, float avg, bool ready, bool finger) {
+  portENTER_CRITICAL(&dataMux);
+  sharedObjectTemp = obj;
+  sharedAmbientTemp = amb;
+  sharedTempAvg = avg;
+  tempReady = ready;
+  fingerOnMlx = finger;
+  portEXIT_CRITICAL(&dataMux);
+}
+
+void setSharedAlarm(bool active, bool muted) {
+  portENTER_CRITICAL(&dataMux);
+  alarmActive = active;
+  alarmMuted = muted;
+  portEXIT_CRITICAL(&dataMux);
+}
+
+bool getAlarmMuted() {
+  bool value;
+  portENTER_CRITICAL(&dataMux);
+  value = alarmMuted;
+  portEXIT_CRITICAL(&dataMux);
+  return value;
+}
+
+void enqueueAlert(const String& msg) {
+  UploadEvent ev;
+  ev.type = UPLOAD_ALERT;
+  ev.bpm = 0;
+  ev.temp = 0.0;
+  ev.alarm = true;
+  strncpy(ev.message, msg.c_str(), sizeof(ev.message) - 1);
+  ev.message[sizeof(ev.message) - 1] = '\0';
+  xQueueSend(uploadQueue, &ev, 0);
+}
+
+void enqueueHeartUpload(int bpm, bool alarm) {
+  UploadEvent ev;
+  ev.type = UPLOAD_HEART;
+  ev.bpm = bpm;
+  ev.temp = 0.0;
+  ev.alarm = alarm;
+  ev.message[0] = '\0';
+  xQueueSend(uploadQueue, &ev, 0);
+}
+
+void enqueueTempUpload(float temp, bool alarm) {
+  UploadEvent ev;
+  ev.type = UPLOAD_TEMP;
+  ev.bpm = 0;
+  ev.temp = temp;
+  ev.alarm = alarm;
+  ev.message[0] = '\0';
+  xQueueSend(uploadQueue, &ev, 0);
+}
+
+/*************************************************
+ * WIFI
+ *************************************************/
+void connectWiFiBlocking() {
+  Serial.print("Dang ket noi WiFi");
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(ssid, password);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiConnectedFlag = true;
+    Serial.println("\nWiFi da ket noi");
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    wifiConnectedFlag = false;
+    Serial.println("\nKhong ket noi duoc WiFi");
+  }
+}
+
+void maintainWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiConnectedFlag = true;
+    return;
+  }
+
+  wifiConnectedFlag = false;
+
+  if (millis() - lastWiFiRetryMillis >= WIFI_RETRY_INTERVAL) {
+    lastWiFiRetryMillis = millis();
+    Serial.println("WiFi mat ket noi, dang reconnect...");
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+  }
+}
+
+/*************************************************
+ * NTP
+ *************************************************/
+void setupTime() {
+  configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+
+  Serial.print("Dang dong bo thoi gian");
+  struct tm timeinfo;
+  unsigned long start = millis();
+
+  while (!getLocalTime(&timeinfo) && millis() - start < 10000) {
+    Serial.print(".");
+    delay(500);
+  }
+
+  if (getLocalTime(&timeinfo)) {
+    Serial.println("\nDong bo thoi gian thanh cong");
+  } else {
+    Serial.println("\nKhong dong bo duoc NTP, van tiep tuc chay");
+  }
+}
+
+/*************************************************
+ * FIREBASE
+ *************************************************/
+bool sendJsonToFirebase(const char* url, const String& method, const String& json) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Bo qua gui Firebase vi WiFi chua ket noi");
+    return false;
+  }
+
+  HTTPClient http;
+  http.setTimeout(1200);
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+
+  int httpCode = -1;
+  if (method == "PUT") {
+    httpCode = http.PUT(json);
+  } else if (method == "POST") {
+    httpCode = http.POST(json);
+  }
+
+  Serial.print("HTTP ");
+  Serial.print(method);
+  Serial.print(" Code: ");
+  Serial.println(httpCode);
+
+  http.end();
+  return (httpCode > 0 && httpCode < 400);
+}
+
+void sendHeartToFirebase(int bpmValue, bool alarmValue) {
+  unsigned long long updatedAt = getEpochMillis();
+
+  String latestJson = "{";
+  latestJson += "\"mode\":\"heart\",";
+  latestJson += "\"bodyTemp\":null,";
+  latestJson += "\"heartRate\":" + String(bpmValue) + ",";
+  latestJson += "\"alarm\":" + String(alarmValue ? "true" : "false") + ",";
+  latestJson += "\"updatedAt\":" + uint64ToString(updatedAt);
+  latestJson += "}";
+
+  String historyJson = latestJson;
+
+  sendJsonToFirebase(firebaseLatestUrl, "PUT", latestJson);
+  sendJsonToFirebase(firebaseHistoryUrl, "POST", historyJson);
+}
+
+void sendTempToFirebase(float tempValue, bool alarmValue) {
+  unsigned long long updatedAt = getEpochMillis();
+
+  String latestJson = "{";
+  latestJson += "\"mode\":\"temp\",";
+  latestJson += "\"bodyTemp\":" + String(tempValue, 1) + ",";
+  latestJson += "\"heartRate\":null,";
+  latestJson += "\"alarm\":" + String(alarmValue ? "true" : "false") + ",";
+  latestJson += "\"updatedAt\":" + uint64ToString(updatedAt);
+  latestJson += "}";
+
+  String historyJson = latestJson;
+
+  sendJsonToFirebase(firebaseLatestUrl, "PUT", latestJson);
+  sendJsonToFirebase(firebaseHistoryUrl, "POST", historyJson);
+}
+
+void sendAlertToFirebase(const char* messageText) {
+  unsigned long long updatedAt = getEpochMillis();
+
+  String json = "{";
+  json += "\"message\":\"" + String(messageText) + "\",";
+  json += "\"updatedAt\":" + uint64ToString(updatedAt);
+  json += "}";
+
+  sendJsonToFirebase(firebaseAlertsUrl, "POST", json);
+}
+
+/*************************************************
+ * RESET
+ *************************************************/
+void resetHeartState() {
+  memset(rates, 0, sizeof(rates));
+  rateSpot = 0;
+  lastBeat = 0;
+  beatsPerMinute = 0;
+  bpmAvg = 0;
+  validBeatCount = 0;
+  lastQueuedBpm = -1;
+  lastHeartDanger = false;
+
+  setSharedHeartState(0, 0, false, false);
+}
+
+void resetTempState() {
+  memset(tempSamples, 0, sizeof(tempSamples));
+  tempSampleIndex = 0;
+  tempSampleCount = 0;
+
+  objectTempRaw = 0.0;
+  ambientTempRaw = 0.0;
+  tempAvg = 0.0;
+
+  newTempSampleAvailable = false;
+  lastQueuedTempTenths = 10000;
+  lastTempDanger = false;
+
+  setSharedTempState(objectTempRaw, ambientTempRaw, tempAvg, false, fingerOnMlx);
+}
+
+void resetTempDetection() {
+  fingerOnMlx = false;
+  mlxTouchStreak = 0;
+  mlxReleaseStreak = 0;
+  setSharedTempState(objectTempRaw, ambientTempRaw, tempAvg, false, false);
+}
+
+void enterMode(ActiveMode newMode) {
+  ActiveMode oldMode;
+  portENTER_CRITICAL(&dataMux);
+  oldMode = activeMode;
+  portEXIT_CRITICAL(&dataMux);
+
+  if (oldMode == newMode) return;
+
+  // Neu roi khoi TEMP mode moi reset detect MLX
+  if (oldMode == MODE_TEMP && newMode != MODE_TEMP) {
+    resetTempDetection();
+  }
+
+  if (oldMode == MODE_HEART && newMode != MODE_HEART) {
+    resetHeartState();
+  }
+
+  if (newMode == MODE_HEART) {
+    resetHeartState();
+    heartStartMillis = millis();
+    setSharedMode(MODE_HEART);
+    Serial.println("Chuyen sang HEART mode");
+  }
+  else if (newMode == MODE_TEMP) {
+    // CHI reset bo dem / mau nhiet do, khong reset fingerOnMlx
+    resetTempState();
+    setSharedMode(MODE_TEMP);
+    Serial.println("Chuyen sang TEMP mode");
+  }
+  else {
+    setSharedMode(MODE_IDLE);
+    Serial.println("Chuyen sang IDLE mode");
+  }
+
+  setSharedAlarm(false, false);
+}
+
+/*************************************************
+ * BUTTON + BUZZER
+ *************************************************/
+void handleButton() {
+  bool currentButtonState = digitalRead(BUTTON_PIN);
+
+  if (lastButtonState == HIGH &&
+      currentButtonState == LOW &&
+      millis() - lastButtonMillis >= buttonDebounceMs) {
+    lastButtonMillis = millis();
+
+    bool active;
+    portENTER_CRITICAL(&dataMux);
+    alarmMuted = true;
+    alarmActive = false;
+    active = alarmActive;
+    portEXIT_CRITICAL(&dataMux);
+
+    (void)active;
+    Serial.println("Da tat canh bao bang nut nhan");
+  }
+
+  lastButtonState = currentButtonState;
+}
+
+void updateBuzzer() {
+  bool active, muted;
+  portENTER_CRITICAL(&dataMux);
+  active = alarmActive;
+  muted = alarmMuted;
+  portEXIT_CRITICAL(&dataMux);
+
+  if (active && !muted) {
+    if ((millis() / 300) % 2 == 0) {
+      ledcWrite(BUZZER_PIN, 128);
+    } else {
+      ledcWrite(BUZZER_PIN, 0);
+    }
+  } else {
+    ledcWrite(BUZZER_PIN, 0);
+  }
+}
+
+/*************************************************
+ * HEART LOGIC
+ *************************************************/
+bool detectFingerOnMax() {
+  long ir = max30102.getIR();
+  sharedIrValue = ir;
+
+  bool detected = (ir >= HEART_IR_THRESHOLD);
+  setSharedHeartState(ir, bpmAvg, heartReady, detected);
+  return detected;
+}
+
+void processHeartMode() {
+  long ir = sharedIrValue;
+  if (!checkForBeat(ir)) return;
+
+  long nowMs = millis();
+
+  if (lastBeat > 0) {
+    long delta = nowMs - lastBeat;
+
+    if (delta > 0) {
+      beatsPerMinute = 60.0 / (delta / 1000.0);
+
+      if (beatsPerMinute > 20 && beatsPerMinute < 255) {
+        rates[rateSpot++] = (byte)beatsPerMinute;
+        rateSpot %= RATE_SIZE;
+
+        int sum = 0;
+        int count = 0;
+        for (byte i = 0; i < RATE_SIZE; i++) {
+          if (rates[i] > 0) {
+            sum += rates[i];
+            count++;
+          }
+        }
+
+        if (count > 0) {
+          bpmAvg = sum / count;
+        }
+
+        if (validBeatCount < 250) {
+          validBeatCount++;
+        }
+      }
+    }
+  }
+
+  lastBeat = nowMs;
+
+  if (!heartReady &&
+      (millis() - heartStartMillis >= HEART_WARMUP_MS) &&
+      validBeatCount >= 3 &&
+      bpmAvg > 0) {
+    heartReady = true;
+    Serial.println("Heart ready");
+  }
+
+  bool muted = getAlarmMuted();
+  bool danger = false;
+
+  if (heartReady && bpmAvg > 0) {
+    danger = (bpmAvg < BPM_MIN || bpmAvg > BPM_MAX);
+  }
+
+  bool alarm = danger && !muted;
+
+  if (danger && !lastHeartDanger) {
+    enqueueAlert("Canh bao: Nhip tim vuot nguong");
+  }
+  lastHeartDanger = danger;
+
+  if (!danger) {
+    muted = false;
+  }
+
+  setSharedHeartState(ir, bpmAvg, heartReady, true);
+  setSharedAlarm(alarm, muted);
+
+  // GUI LEN FIREBASE MOI KHI BPM AVG DOI
+  if (heartReady && bpmAvg > 0 && bpmAvg != lastQueuedBpm) {
+    lastQueuedBpm = bpmAvg;
+    enqueueHeartUpload(bpmAvg, alarm);
+  }
+}
+
+/*************************************************
+ * TEMP LOGIC
+ *************************************************/
+void sampleMlxAndDetectFinger() {
+  if (millis() - lastTempSampleMillis < TEMP_SAMPLE_INTERVAL) return;
+  lastTempSampleMillis = millis();
+
+  float amb = mlx.readAmbientTempC();
+  float obj = mlx.readObjectTempC();
+
+  if (isnan(amb) || isnan(obj)) {
+    mlxReleaseStreak++;
+    mlxTouchStreak = 0;
+    if (mlxReleaseStreak >= TEMP_RELEASE_CONFIRM) {
+      fingerOnMlx = false;
+    }
+    setSharedTempState(objectTempRaw, ambientTempRaw, tempAvg, tempReady, fingerOnMlx);
+    return;
+  }
+
+  ambientTempRaw = amb;
+  objectTempRaw = obj;
+  newTempSampleAvailable = true;
+
+  bool rangeOk = (obj >= TEMP_TOUCH_MIN && obj <= TEMP_TOUCH_MAX);
+  bool deltaOk = ((obj - amb) >= TEMP_TOUCH_DELTA);
+  bool rawTouch = rangeOk && deltaOk;
+
+  if (rawTouch) {
+    if (mlxTouchStreak < 255) mlxTouchStreak++;
+    mlxReleaseStreak = 0;
+  } else {
+    if (mlxReleaseStreak < 255) mlxReleaseStreak++;
+    mlxTouchStreak = 0;
+  }
+
+  if (mlxTouchStreak >= TEMP_TOUCH_CONFIRM) {
+    fingerOnMlx = true;
+  }
+
+  if (mlxReleaseStreak >= TEMP_RELEASE_CONFIRM) {
+    fingerOnMlx = false;
+  }
+
+  setSharedTempState(objectTempRaw, ambientTempRaw, tempAvg, tempReady, fingerOnMlx);
+}
+
+bool isTempStable() {
+  if (tempSampleCount < 5) return false;
+
+  float minV = tempSamples[0];
+  float maxV = tempSamples[0];
+
+  for (byte i = 1; i < tempSampleCount; i++) {
+    if (tempSamples[i] < minV) minV = tempSamples[i];
+    if (tempSamples[i] > maxV) maxV = tempSamples[i];
+  }
+
+  return ((maxV - minV) <= TEMP_STABLE_RANGE);
+}
+
+void processTempMode() {
+  if (!newTempSampleAvailable) return;
+  newTempSampleAvailable = false;
+
+  float corrected = objectTempRaw + TEMP_CAL_OFFSET;
+
+  tempSamples[tempSampleIndex++] = corrected;
+  tempSampleIndex %= 8;
+  if (tempSampleCount < 8) tempSampleCount++;
+
+  float sum = 0.0;
+  for (byte i = 0; i < tempSampleCount; i++) {
+    sum += tempSamples[i];
+  }
+
+  if (tempSampleCount > 0) {
+    tempAvg = sum / tempSampleCount;
+  }
+
+  if (!tempReady && isTempStable()) {
+    tempReady = true;
+    Serial.println("Temp ready");
+  }
+
+  bool muted = getAlarmMuted();
+  bool danger = false;
+
+  if (tempReady) {
+    danger = (tempAvg < FEVER_TEMP_MIN || tempAvg > FEVER_TEMP_MAX);
+  }
+
+  bool alarm = danger && !muted;
+
+  if (danger && !lastTempDanger) {
+    enqueueAlert("Canh bao: Nhiet do vuot nguong");
+  }
+  lastTempDanger = danger;
+
+  if (!danger) {
+    muted = false;
+  }
+
+  setSharedTempState(objectTempRaw, ambientTempRaw, tempAvg, tempReady, fingerOnMlx);
+  setSharedAlarm(alarm, muted);
+
+  // GUI LEN FIREBASE KHI NHIET DO DOI MOI 0.1 C
+  if (tempReady) {
+    int tempTenths = (int)(tempAvg * 10.0f + (tempAvg >= 0 ? 0.5f : -0.5f));
+    if (tempTenths != lastQueuedTempTenths) {
+      lastQueuedTempTenths = tempTenths;
+      enqueueTempUpload(tempAvg, alarm);
+    }
+  }
+}
+
+/*************************************************
+ * SENSOR TASK
+ *************************************************/
+void sensorTask(void* pvParameters) {
+  (void)pvParameters;
+
+  for (;;) {
+    bool maxDetected = detectFingerOnMax();
+
+    if (maxDetected) {
+      if (activeMode != MODE_HEART) {
+        enterMode(MODE_HEART);
+      }
+
+      processHeartMode();
+      vTaskDelay(pdMS_TO_TICKS(HEART_LOOP_DELAY_MS));
+      continue;
+    }
+
+    if (activeMode == MODE_HEART && !maxDetected) {
+      enterMode(MODE_IDLE);
+    }
+
+    sampleMlxAndDetectFinger();
+
+    if (fingerOnMlx) {
+      if (activeMode != MODE_TEMP) {
+        enterMode(MODE_TEMP);
+      }
+
+      processTempMode();
+      vTaskDelay(pdMS_TO_TICKS(IDLE_LOOP_DELAY_MS));
+      continue;
+    }
+
+    if (activeMode == MODE_TEMP && !fingerOnMlx) {
+      enterMode(MODE_IDLE);
+    }
+
+    setSharedAlarm(false, false);
+    vTaskDelay(pdMS_TO_TICKS(IDLE_LOOP_DELAY_MS));
+  }
+}
+
+/*************************************************
+ * FIREBASE TASK
+ *************************************************/
+void firebaseTask(void* pvParameters) {
+  (void)pvParameters;
+
+  for (;;) {
+    maintainWiFi();
+
+    UploadEvent ev;
+    if (xQueueReceive(uploadQueue, &ev, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (ev.type == UPLOAD_HEART) {
+        sendHeartToFirebase(ev.bpm, ev.alarm);
+      } else if (ev.type == UPLOAD_TEMP) {
+        sendTempToFirebase(ev.temp, ev.alarm);
+      } else if (ev.type == UPLOAD_ALERT) {
+        sendAlertToFirebase(ev.message);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+/*************************************************
+ * DEBUG
+ *************************************************/
+void printDebug() {
+  if (millis() - lastDebugMillis < DEBUG_INTERVAL) return;
+  lastDebugMillis = millis();
+
+  ActiveMode modeCopy;
+  bool alarmCopy;
+  bool mutedCopy;
+  bool heartReadyCopy;
+  bool tempReadyCopy;
+  bool maxCopy;
+  bool mlxCopy;
+  long irCopy;
+  int bpmCopy;
+  float objCopy;
+  float ambCopy;
+  float tempCopy;
+
+  portENTER_CRITICAL(&dataMux);
+  modeCopy = activeMode;
+  alarmCopy = alarmActive;
+  mutedCopy = alarmMuted;
+  heartReadyCopy = heartReady;
+  tempReadyCopy = tempReady;
+  maxCopy = fingerOnMax;
+  mlxCopy = fingerOnMlx;
+  irCopy = sharedIrValue;
+  bpmCopy = sharedBpmAvg;
+  objCopy = sharedObjectTemp;
+  ambCopy = sharedAmbientTemp;
+  tempCopy = sharedTempAvg;
+  portEXIT_CRITICAL(&dataMux);
+
+  Serial.print("Mode: ");
+  Serial.print(modeToString(modeCopy));
+
+  if (modeCopy == MODE_HEART) {
+    Serial.print(" | IR: ");
+    Serial.print(irCopy);
+    Serial.print(" | BPM AVG: ");
+    Serial.print(bpmCopy);
+    Serial.print(" | Ready: ");
+    Serial.print(heartReadyCopy ? "YES" : "NO");
+    Serial.print(" | FingerMAX: ");
+    Serial.print(maxCopy ? "YES" : "NO");
+  }
+  else if (modeCopy == MODE_TEMP) {
+    Serial.print(" | Obj: ");
+    Serial.print(objCopy, 2);
+    Serial.print(" | Amb: ");
+    Serial.print(ambCopy, 2);
+    Serial.print(" | Temp AVG: ");
+    Serial.print(tempCopy, 2);
+    Serial.print(" | Ready: ");
+    Serial.print(tempReadyCopy ? "YES" : "NO");
+    Serial.print(" | FingerMLX: ");
+    Serial.print(mlxCopy ? "YES" : "NO");
+  }
+
+  Serial.print(" | Alarm: ");
+  Serial.print(alarmCopy ? "ON" : "OFF");
+  Serial.print(" | Muted: ");
+  Serial.println(mutedCopy ? "YES" : "NO");
+}
+
+/*************************************************
+ * SETUP
+ *************************************************/
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // SDA = 22, SCL = 21 theo mach cua ban
+  Wire.begin(22, 21);
+
+  ledcAttach(BUZZER_PIN, 2000, 8);
+  ledcWrite(BUZZER_PIN, 0);
+
+  connectWiFiBlocking();
+  setupTime();
+
+  if (!mlx.begin()) {
+    Serial.println("Khong tim thay MLX90614");
+    while (1) delay(100);
+  }
+
+  if (!max30102.begin(Wire, I2C_SPEED_STANDARD)) {
+    Serial.println("Khong tim thay MAX30102");
+    while (1) delay(100);
+  }
+
+  byte ledBrightness = 60;
+  byte sampleAverage = 4;
+  byte ledMode = 2;
+  int sampleRate = 100;
+  int pulseWidth = 411;
+  int adcRange = 4096;
+
+  max30102.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
+  max30102.setPulseAmplitudeRed(0x3F);
+  max30102.setPulseAmplitudeGreen(0);
+
+  uploadQueue = xQueueCreate(30, sizeof(UploadEvent));
+  if (uploadQueue == NULL) {
+    Serial.println("Khong tao duoc upload queue");
+    while (1) delay(100);
+  }
+
+  enterMode(MODE_IDLE);
+
+  xTaskCreatePinnedToCore(sensorTask, "SensorTask", 8192, NULL, 2, NULL, 1);
+  xTaskCreatePinnedToCore(firebaseTask, "FirebaseTask", 8192, NULL, 1, NULL, 0);
+
+  Serial.println("He thong san sang");
+  Serial.println("MAX co uu tien cao hon MLX");
+  Serial.println("BPM se gui ngay khi thay doi");
+}
+
+/*************************************************
+ * LOOP
+ *************************************************/
+void loop() {
+  handleButton();
+  updateBuzzer();
+  printDebug();
+  delay(10);
+}
